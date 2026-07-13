@@ -1356,6 +1356,32 @@ class Overlay(QWidget):
         self._esp_running = False
         super().closeEvent(event)
 
+    def _force_foreground(self, hwnd):
+        """Steal foreground to hwnd. Plain SetForegroundWindow is refused by Windows
+        unless our thread owns the foreground, so attach to the current foreground
+        thread's input queue for the duration (the standard workaround)."""
+        u = ctypes.windll.user32
+        try:
+            hwnd = int(hwnd)
+            fg = u.GetForegroundWindow()
+            our_tid = ctypes.windll.kernel32.GetCurrentThreadId()
+            fg_tid = u.GetWindowThreadProcessId(fg, None) if fg else 0
+            attached = False
+            if fg_tid and fg_tid != our_tid:
+                attached = bool(u.AttachThreadInput(our_tid, fg_tid, True))
+            # ALT down/up nudges Windows into allowing the foreground change.
+            u.keybd_event(0x12, 0, 0, 0)        # VK_MENU down
+            u.keybd_event(0x12, 0, 0x0002, 0)   # VK_MENU up (KEYEVENTF_KEYUP)
+            u.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)  # TOPMOST|NOSIZE|NOMOVE|SHOWWINDOW
+            u.BringWindowToTop(hwnd)
+            u.SetForegroundWindow(hwnd)
+            u.SetActiveWindow(hwnd)
+            u.SetFocus(hwnd)
+            if attached:
+                u.AttachThreadInput(our_tid, fg_tid, False)
+        except Exception:
+            pass
+
     def _toggle_menu(self):
         menu = next((w for w in QApplication.topLevelWidgets() if isinstance(w, Menu)), None)
         if menu is None:
@@ -1364,24 +1390,24 @@ class Overlay(QWidget):
         menu.setVisible(show)
         if show:
             # Give the menu real input focus and free the mouse so clicks land in
-            # the menu instead of driving the game camera. Bringing the menu to the
-            # foreground makes the game lose focus and release its cursor clip.
+            # the menu instead of driving the game camera. Once the menu is truly
+            # foreground the game loses focus and stops re-clipping the cursor.
             menu.raise_()
             menu.activateWindow()
+            self._force_foreground(menu.winId())
             try:
                 ctypes.windll.user32.ClipCursor(None)      # unlock cursor from game
-                ctypes.windll.user32.SetForegroundWindow(int(menu.winId()))
-                ctypes.windll.user32.ShowCursor(True)
+                # ShowCursor is a counter; pump it positive so the arrow is visible.
+                for _ in range(6):
+                    if ctypes.windll.user32.ShowCursor(True) >= 0:
+                        break
             except Exception:
                 pass
-            log("menu opened (F1) — cursor released to menu")
+            log("menu opened (F1) — forced foreground, cursor released to menu")
         else:
             # Hand focus back to the game so movement/mouse resume.
-            try:
-                if self.game_hwnd:
-                    ctypes.windll.user32.SetForegroundWindow(int(self.game_hwnd))
-            except Exception:
-                pass
+            if self.game_hwnd:
+                self._force_foreground(self.game_hwnd)
             log("menu closed (F1) — focus returned to game")
 
     def _poll_keys(self):
